@@ -10,8 +10,7 @@ Appli web de QCM (PWA) installable sur iPhone, utilisable hors ligne. Les donné
 ## Installation sur l'iPhone
 Ouvrir le lien dans **Safari** → bouton Partager → « Sur l'écran d'accueil ». Toujours l'ouvrir depuis l'icône (les données sont liées à l'appli installée).
 
-## Clé Gemini (gratuite)
-https://aistudio.google.com/apikey → « Create API key » → la coller dans Réglages → « Enregistrer et tester la clé ».
-Si Gemini ne fonctionne pas : bouton « Copier-coller avec n'importe quelle IA » sur la page du cours.
+## Ajouter des QCM
+Dans un cours, bouton + → copier le prompt, le coller dans n'importe quelle IA (ChatGPT, Claude, Gemini…) avec le PDF du cours, puis coller la réponse dans l'appli.
 
 Aucune donnée personnelle n'est dans le dépôt : il peut être public.

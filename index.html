@@ -2,7 +2,7 @@
 <html lang="fr">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover">
 <title>Révisions Kiné</title>
 <meta name="theme-color" content="#f4f5f7" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#0e1013" media="(prefers-color-scheme: dark)">
@@ -29,10 +29,11 @@
  --sh:light-dark(0 1px 2px rgba(16,24,40,.05),0 0 0 transparent);--sh2:light-dark(0 8px 30px rgba(16,24,40,.10),0 8px 30px rgba(0,0,0,.5));
  --ease:cubic-bezier(.2,.8,.2,1);--spring:cubic-bezier(.34,1.4,.64,1)}
 *{box-sizing:border-box;min-width:0;-webkit-tap-highlight-color:transparent}
-html,body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 -apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",Roboto,sans-serif;overflow-x:clip;-webkit-font-smoothing:antialiased}
+html,body{margin:0;overscroll-behavior-x:none;background:var(--bg);color:var(--ink);font:16px/1.5 -apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",Roboto,sans-serif;overflow-x:clip;-webkit-font-smoothing:antialiased}
 button,input,select,textarea{font:inherit;color:inherit}
 button{cursor:pointer;-webkit-user-select:none;user-select:none}
-#app{max-width:720px;margin:0 auto;padding:calc(env(safe-area-inset-top) + 10px) 18px calc(env(safe-area-inset-bottom) + 112px)}
+body::before{content:"";position:fixed;top:0;left:0;right:0;height:env(safe-area-inset-top);background:var(--bg);z-index:15}
+#app{max-width:720px;min-height:100vh;margin:0 auto;padding:calc(env(safe-area-inset-top) + 4px) 18px calc(env(safe-area-inset-bottom) + 112px)}
 #app.quizmode{padding-bottom:calc(env(safe-area-inset-bottom) + 150px)}
 h1{font-size:32px;line-height:1.08;letter-spacing:-.02em;margin:6px 0 4px;text-wrap:balance}
 h2{font-size:13px;font-weight:600;color:var(--mute);margin:26px 4px 8px;text-transform:none}
@@ -40,7 +41,7 @@ h2{font-size:13px;font-weight:600;color:var(--mute);margin:26px 4px 8px;text-tra
 .small{font-size:13px;color:var(--mute)}
 a{color:var(--acc)}
 /* barre du haut */
-.top{display:flex;align-items:center;gap:10px;min-height:44px;margin-bottom:4px}
+.top{display:flex;align-items:center;gap:10px;min-height:56px;margin:0 -18px 4px;padding:6px 18px;position:sticky;top:env(safe-area-inset-top);z-index:4;background:var(--bg)}
 .top .sp{flex:1}
 .ib{width:40px;height:40px;border-radius:50%;border:0;background:var(--card);box-shadow:var(--sh);display:inline-flex;align-items:center;justify-content:center;color:var(--ink);flex:none;transition:transform .15s var(--ease),background .2s}
 .ib svg{width:20px;height:20px}
@@ -74,7 +75,8 @@ button:not(:disabled):active,.press:active{transform:scale(.965)}
 .grid2{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:10px}
 input[type=text],input[type=password],input[type=number],textarea,select{width:100%;font-size:16px;padding:13px 14px;border-radius:14px;border:1px solid var(--line);background:var(--card2);outline:none;transition:border-color .2s,box-shadow .2s}
 input:focus,textarea:focus,select:focus{border-color:var(--acc);box-shadow:0 0 0 4px var(--accs)}
-textarea{min-height:140px;font-family:ui-monospace,Menlo,monospace;font-size:13px}
+textarea{min-height:140px;font-family:ui-monospace,Menlo,monospace;font-size:16px!important}
+input,select,textarea{font-size:16px!important}
 label.f{display:block;font-size:13px;color:var(--mute);margin:14px 4px 6px;font-weight:500}
 .bar{height:6px;background:var(--card2);border-radius:3px;overflow:hidden}
 .bar>i{display:block;height:100%;background:var(--ok);border-radius:3px;transform-origin:left}
@@ -98,7 +100,7 @@ nav button.on{color:var(--acc);background:var(--accs)}
 nav button.on svg{transform:translateY(-1px) scale(1.06)}
 nav .badge{position:absolute;top:5px;left:calc(50% + 6px);background:var(--acc);color:#fff;border-radius:99px;font-size:10px;line-height:16px;min-width:16px;padding:0 4px;text-align:center}
 /* QCM */
-.qtop{display:flex;align-items:center;gap:12px;margin-bottom:6px}
+.qtop{display:flex;align-items:center;gap:12px;margin:0 -18px 6px;padding:8px 18px;position:sticky;top:env(safe-area-inset-top);z-index:4;background:var(--bg)}
 .prog{flex:1;height:6px;background:var(--card2);border-radius:3px;overflow:hidden}.prog>i{display:block;height:100%;background:linear-gradient(90deg,var(--acc2),var(--acc));border-radius:3px;transition:width .45s var(--ease)}
 .qnum{font-size:13px;color:var(--mute);font-variant-numeric:tabular-nums;white-space:nowrap}
 .ctx{font-size:13px;color:var(--mute);margin:14px 2px 6px}
@@ -163,7 +165,8 @@ nav .badge{position:absolute;top:5px;left:calc(50% + 6px);background:var(--acc);
 .chk+.chk{border-top:1px solid var(--line)}
 .chk input{width:22px;height:22px;accent-color:var(--acc);flex:none}
 .empty{text-align:center;color:var(--mute);padding:34px 16px}
-.empty svg{width:84px;height:84px;margin-bottom:8px}
+.empty svg{display:block;width:84px;height:84px;margin:0 auto 12px}
+
 .timer{font-variant-numeric:tabular-nums;font-weight:700;color:var(--acc);font-size:15px}
 .dots{display:flex;flex-wrap:wrap;gap:6px;margin:14px 0}
 .dots button{width:34px;height:34px;border-radius:10px;border:0;background:var(--card);box-shadow:var(--sh);font-size:12px;font-weight:600;color:var(--mute);transition:background .2s,color .2s}
@@ -171,6 +174,10 @@ nav .badge{position:absolute;top:5px;left:calc(50% + 6px);background:var(--acc);
 .ring{display:block}.ring circle{transition:stroke-dashoffset .9s var(--ease)}
 .statrow{display:flex;align-items:center;gap:16px}
 .big{font-size:30px;font-weight:800;letter-spacing:-.02em;line-height:1}
+/* élément tout juste créé */
+.li.flash{animation:flash 1.6s ease both}
+@keyframes flash{0%,40%{background:var(--accs)}100%{background:transparent}}
+
 @media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
 </style>
 </head>

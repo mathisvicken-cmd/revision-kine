@@ -169,61 +169,6 @@ function addQuestions(coursId, arr) {
   return { added: added.length, skipped };
 }
 
-/* ---------- Gemini ---------- */
-// message clair quand l'API n'est pas activée sur le projet Google de la clé
-function gErr(status, j) {
-  const m = j?.error?.message || 'erreur';
-  if (/has not been used in project|is disabled|SERVICE_DISABLED/i.test(m)) {
-    const link = (m.match(/https:\/\/console\.developers\.google\.com\S+/) || [''])[0].replace(/[.,]$/, '');
-    return new Error("L'API Gemini n'est pas activée pour cette clé. Ouvre ce lien, clique sur « Activer », attends 2-3 minutes puis réessaie : " + link + " — ou crée plutôt ta clé directement sur aistudio.google.com/apikey (« Create API key in new project »).");
-  }
-  return new Error(`${status} — ${m}`);
-}
-const GURL = 'https://generativelanguage.googleapis.com/v1beta/';
-async function listModels(key) {
-  const r = await fetch(GURL + 'models?pageSize=200', { headers: { 'x-goog-api-key': key } });
-  const j = await r.json(); if (!r.ok) throw gErr(r.status, j);
-  const ver = n => (n.match(/gemini-(\d+(?:\.\d+)?)/) || [0, 0])[1] * 1;
-  return (j.models || []).filter(m => (m.supportedGenerationMethods || []).includes('generateContent'))
-    .map(m => m.name.replace('models/', ''))
-    .filter(n => /^gemini-.*flash/.test(n) && !/(image|tts|live|audio|embed|thinking-exp|robotics|computer)/.test(n))
-    .sort((a, b) => (ver(b) - ver(a)) || (a.includes('lite') - b.includes('lite')) || (a.includes('preview') - b.includes('preview')) || a.length - b.length);
-}
-const SCHEMA = { type: 'OBJECT', properties: { questions: { type: 'ARRAY', items: { type: 'OBJECT', properties: {
-  enonce: { type: 'STRING' }, propositions: { type: 'ARRAY', items: { type: 'OBJECT', properties: { texte: { type: 'STRING' }, vrai: { type: 'BOOLEAN' }, explication: { type: 'STRING' } }, required: ['texte', 'vrai', 'explication'] } },
-  explication: { type: 'STRING' }, page: { type: 'INTEGER' }, figure_page: { type: 'INTEGER' }, image_wikimedia: { type: 'STRING' } },
-  required: ['enonce', 'propositions', 'explication', 'page', 'figure_page', 'image_wikimedia'] } } }, required: ['questions'] };
-async function geminiGenerate(cours, n, status) {
-  if (!S.set.apiKey) throw new Error("Ajoute d'abord ta clé Gemini dans Réglages.");
-  const f = await dbGet('files', cours.id); if (!f) throw new Error("Ce cours n'a pas de PDF : ajoute-le d'abord.");
-  if (f.blob.size > 18e6) throw new Error('PDF trop lourd pour un envoi direct (> 18 Mo). Utilise le copier-coller.');
-  const b64 = await blobToB64(f.blob);
-  const prompt = buildPrompt(cours, n);
-  const models = [S.set.model, ...(S.set.models || [])].filter((m, i, a) => m && a.indexOf(m) === i);
-  if (!models.length) models.push('gemini-flash-latest');
-  let lastErr;
-  for (const model of models.slice(0, 4)) {
-    for (const withSchema of [true, false]) {
-      status(`Génération avec ${model}…`);
-      const body = { contents: [{ role: 'user', parts: [{ inline_data: { mime_type: 'application/pdf', data: b64 } }, { text: prompt }] }],
-        generationConfig: Object.assign({ responseMimeType: 'application/json', maxOutputTokens: 65536 }, withSchema ? { responseSchema: SCHEMA } : {}) };
-      let r, j;
-      try { r = await fetch(GURL + `models/${model}:generateContent`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': S.set.apiKey }, body: JSON.stringify(body) }); j = await r.json(); }
-      catch (e) { throw new Error('Pas de connexion internet (la génération en a besoin).'); }
-      if (r.ok) {
-        const txt = (j.candidates?.[0]?.content?.parts || []).filter(p => p.text && !p.thought).map(p => p.text).join('');
-        if (!txt) { lastErr = new Error('Réponse vide (' + (j.candidates?.[0]?.finishReason || j.promptFeedback?.blockReason || '?') + ')'); break; }
-        return parseAI(txt);
-      }
-      lastErr = gErr(r.status, j);
-      if (r.status === 403) break;
-      if (r.status === 400 && withSchema) continue; // schéma refusé : on réessaie sans
-      break; // 429 quota / 404 modèle / 5xx : modèle suivant
-    }
-  }
-  throw lastErr || new Error('Échec de la génération');
-}
-
 /* ---------- images Wikimedia (si pas de figure dans le cours) ---------- */
 async function wikimedia(q) {
   if (q.wiki) return q.wiki;
@@ -277,17 +222,22 @@ document.addEventListener('click', e => { const el = e.target.closest('[data-a]'
 let view = { name: 'home' }, hist = [], anim = '';
 function go(name, p = {}, push = true) { if (push) hist.push(view); view = { name, ...p }; anim = push ? 'v-push' : 'v-fade'; render(); scrollTo(0, 0); }
 function back() { view = hist.pop() || { name: 'home' }; anim = 'v-back'; render(); }
-function tab(name) { if (view.name === name && !hist.length) return; hist = []; go(name, {}, false); }
+const TABS = ['home', 'erreurs', 'examSetup', 'stats', 'settings'];
+const rootTab = () => ({ matiere: 'home', cours: 'home', questions: 'home', examResult: 'examSetup' }[view.name] || view.name);
+function tab(name, dir) { if (view.name === name && !hist.length) return; const d = dir || (TABS.indexOf(name) > TABS.indexOf(rootTab()) ? 'v-push' : 'v-back'); hist = []; view = { name }; anim = d; render(); scrollTo(0, 0); }
 let timerId = null;
 function render() {
   clearInterval(timerId); A = {}; ai = 0;
   const v = VIEWS[view.name] || VIEWS.home;
   $app.innerHTML = v(view);
+  // la barre d'action est sortie de #app pour rester fixe pendant les animations
+  document.querySelectorAll('body > .actionbar').forEach(x => x.remove());
+  const ab = $app.querySelector('.actionbar'); if (ab) document.body.appendChild(ab);
   $app.classList.toggle('quizmode', ['quiz', 'exam'].includes(view.name));
   const animated = !!anim;
   clearTimeout(render.t); $app.classList.remove('v-push', 'v-back', 'v-fade');
   if (animated) { void $app.offsetWidth; $app.classList.add(anim); anim = ''; render.t = setTimeout(() => $app.classList.remove('v-push', 'v-back', 'v-fade'), 700); }
-  renderNav(); animateRings(animated);
+  renderNav(); animateRings(animated); flashId = null;
   if (v.after) v.after(view);
 }
 const top = (backLabel, right = '') => `<div class="top">${backLabel ? `<button class="backb" data-a="${on(back)}">${I(IC.back, 2.4)}${esc(backLabel)}</button>` : ''}<span class="sp"></span>${right}</div>`;
@@ -299,6 +249,54 @@ function renderNav() {
   $nav.innerHTML = tabs.map(([v, t, ic]) => `<button class="${root === v ? 'on' : ''}" data-a="${on(() => tab(v))}">${I(ic, root === v ? 2.2 : 1.8)}${v === 'erreurs' && nE ? `<span class="badge">${nE}</span>` : ''}${t}</button>`).join('');
 }
 
+/* ---------- glisser vers le bas pour fermer ---------- */
+function dragDown(panel, zone, onClose, fadeEl) {
+  let y0 = null, dy = 0, t0 = 0;
+  zone.addEventListener('touchstart', e => {
+    if (e.target.closest('input,textarea,select') || (panel.scrollTop > 0 && !e.target.closest('.vhead'))) { y0 = null; return; }
+    y0 = e.touches[0].clientY; dy = 0; t0 = Date.now();
+  }, { passive: true });
+  zone.addEventListener('touchmove', e => {
+    if (y0 === null) return; dy = e.touches[0].clientY - y0;
+    if (dy <= 0) { panel.style.transform = ''; return; }
+    e.preventDefault(); panel.style.transition = 'none'; panel.style.transform = `translateY(${dy}px)`;
+    if (fadeEl) fadeEl.style.backgroundColor = `rgba(10,12,16,${Math.max(0, .42 - dy / 900)})`;
+  }, { passive: false });
+  zone.addEventListener('touchend', () => {
+    if (y0 === null) return; y0 = null; const v = dy / Math.max(1, Date.now() - t0);
+    panel.style.transition = 'transform .25s cubic-bezier(.2,.8,.2,1)';
+    if (dy > 110 || (dy > 40 && v > .5)) { panel.style.transform = 'translateY(105%)'; if (fadeEl) { fadeEl.style.transition = 'background-color .25s'; fadeEl.style.backgroundColor = 'rgba(10,12,16,0)'; } setTimeout(onClose, 200); }
+    else { panel.style.transform = ''; if (fadeEl) fadeEl.style.backgroundColor = ''; }
+  });
+}
+
+/* ---------- glisser horizontalement entre les pages ---------- */
+function swipeTarget(dx) {
+  const n = view.name;
+  if (n === 'exam') return dx > 0 ? (ses.i > 0 ? () => examGo(ses.i - 1) : null) : (ses.i < ses.ids.length - 1 ? () => examGo(ses.i + 1) : null);
+  if (n === 'quiz') return dx < 0 && ses?.done && ses.i < ses.ids.length ? nextQ : null;
+  if (dx > 0) { if (hist.length) return back; const i = TABS.indexOf(rootTab()); return i > 0 ? () => tab(TABS[i - 1], 'v-back') : null; }
+  if (hist.length) return null; const i = TABS.indexOf(rootTab()); return i < TABS.length - 1 ? () => tab(TABS[i + 1], 'v-push') : null;
+}
+let sw = null;
+document.addEventListener('touchstart', e => {
+  if (document.querySelector('.ov,.viewer') || e.target.closest('input,textarea,select,nav')) { sw = null; return; }
+  const t = e.touches[0]; sw = { x: t.clientX, y: t.clientY, t: Date.now(), dx: 0, lock: null };
+}, { passive: true });
+document.addEventListener('touchmove', e => {
+  if (!sw) return; const t = e.touches[0], dx = t.clientX - sw.x, dy = t.clientY - sw.y;
+  if (sw.lock === null && (Math.abs(dx) > 12 || Math.abs(dy) > 12)) sw.lock = Math.abs(dx) > Math.abs(dy) * 1.4 ? 'h' : 'v';
+  if (sw.lock !== 'h') return;
+  sw.dx = swipeTarget(dx) ? dx : dx * .12;
+  $app.style.transition = 'none'; $app.style.transform = `translateX(${sw.dx}px)`; $app.style.opacity = 1 - Math.min(Math.abs(sw.dx) / 700, .35);
+}, { passive: true });
+document.addEventListener('touchend', () => {
+  if (!sw || sw.lock !== 'h') { sw = null; return; }
+  const dx = sw.dx, v = Math.abs(dx) / Math.max(1, Date.now() - sw.t), go2 = swipeTarget(dx); sw = null;
+  if (go2 && (Math.abs(dx) > 90 || (Math.abs(dx) > 35 && v > .45))) { $app.style.transition = ''; $app.style.transform = ''; $app.style.opacity = ''; go2(); }
+  else { $app.style.transition = 'transform .25s cubic-bezier(.2,.8,.2,1),opacity .25s'; $app.style.transform = ''; $app.style.opacity = ''; }
+});
+
 /* ---------- feuilles modales ---------- */
 function sheet(html, bind) {
   const ov = document.createElement('div'); ov.className = 'ov';
@@ -306,7 +304,8 @@ function sheet(html, bind) {
   let closed = false;
   const close = () => { if (closed) return; closed = true; ov.classList.add('out'); setTimeout(() => ov.remove(), 220); };
   ov.addEventListener('click', e => { if (e.target === ov) close(); });
-  bind && bind(ov.querySelector('.sheet'), close); return close;
+  const sh = ov.querySelector('.sheet'); dragDown(sh, sh, close, ov);
+  bind && bind(sh, close); return close;
 }
 function actions(title, items) {
   sheet(`${title ? `<h2>${esc(title)}</h2>` : ''}<div class="group">${items.map((it, i) => `<button class="li noic" data-i="${i}" style="${it.danger ? 'color:var(--ko)' : ''}">${it.icon ? `<span style="width:22px;height:22px;display:inline-flex;opacity:.8">${I(it.icon)}</span>` : ''}<span class="grow t" style="font-weight:600">${esc(it.label)}</span></button>`).join('')}</div><button class="btn w ghost" id="cx" style="margin-top:6px">Annuler</button>`, (el, close) => {
@@ -348,7 +347,8 @@ async function openPages(coursId, start = 1) {
   body.addEventListener('scroll', () => { vw.querySelector('#vp').textContent = `Page ${cur()} / ${N}`; }, { passive: true });
   const goto = n => { const p = pgs[Math.min(N, Math.max(1, n)) - 1]; body.scrollTo({ top: p.offsetTop - 12, behavior: 'smooth' }); };
   vw.querySelector('#vu').onclick = () => goto(cur() - 1); vw.querySelector('#vd').onclick = () => goto(cur() + 1);
-  vw.querySelector('#vx').onclick = () => { io.disconnect(); vw.classList.add('out'); document.body.style.overflow = ''; setTimeout(() => vw.remove(), 220); };
+  const vclose = () => { io.disconnect(); vw.classList.add('out'); document.body.style.overflow = ''; setTimeout(() => vw.remove(), 220); };
+  vw.querySelector('#vx').onclick = vclose; dragDown(vw, vw.querySelector('.vhead'), () => { io.disconnect(); document.body.style.overflow = ''; vw.remove(); });
   requestAnimationFrame(() => { body.scrollTop = pgs[start - 1].offsetTop - 12; });
 }
 function openImage(src, title) {
@@ -356,6 +356,7 @@ function openImage(src, title) {
   vw.innerHTML = `<div class="vhead"><button class="ib" id="vx">${I(IC.x)}</button><div class="t">${esc(title || 'Illustration')}</div><span style="width:40px"></span></div><div class="vbody"><div class="pg"><img src="${esc(src)}"></div></div>`;
   document.body.appendChild(vw); document.body.style.overflow = 'hidden';
   vw.querySelector('#vx').onclick = () => { vw.classList.add('out'); document.body.style.overflow = ''; setTimeout(() => vw.remove(), 220); };
+  dragDown(vw, vw.querySelector('.vhead'), () => { document.body.style.overflow = ''; vw.remove(); });
 }
 
 /* ---------- correction d'une question ---------- */
@@ -395,7 +396,7 @@ VIEWS.home = () => {
   const g = statsOf(S.questions), nE = erreurs().length;
   const items = S.matieres.slice().sort((a, b) => a.nom.localeCompare(b.nom, 'fr')).map(m => {
     const cs = coursOfMat(m.id); const st = statsOf(S.questions.filter(q => cs.some(c => c.id === q.coursId)));
-    return `<button class="li" data-a="${on(() => go('matiere', { id: m.id }))}"><span class="badge-ic" style="background:${colorOf(m.id)}">${esc(initials(m.nom))}</span><span class="grow"><span class="t">${esc(m.nom)}</span><span class="m">${cs.length} cours · ${st.total} QCM${st.seen ? ` · ${st.rate} %` : ''}</span>${st.seen ? `<span style="display:block;margin-top:7px">${bar(st.rate)}</span>` : ''}</span>${chev}</button>`;
+    return `<button class="li ${flashId === m.id ? 'flash' : ''}" data-a="${on(() => go('matiere', { id: m.id }))}"><span class="badge-ic" style="background:${colorOf(m.id)}">${esc(initials(m.nom))}</span><span class="grow"><span class="t">${esc(m.nom)}</span><span class="m">${cs.length} cours · ${st.total} QCM${st.seen ? ` · ${st.rate} %` : ''}</span>${st.seen ? `<span style="display:block;margin-top:7px">${bar(st.rate)}</span>` : ''}</span>${chev}</button>`;
   }).join('');
   return `<div class="top"><h1 style="margin:0">Révisions</h1><span class="sp"></span><button class="ib acc" data-a="${on(newMatiere)}" aria-label="Nouvelle matière">${I(IC.plus, 2.6)}</button></div>
   <div class="stagger">
@@ -405,7 +406,8 @@ VIEWS.home = () => {
   ${items ? `<div class="group">${items}</div>` : `<div class="empty">${emptyArt}<div style="font-weight:600;color:var(--ink)">Aucune matière</div>Touche <b>+</b> pour créer ta première matière<br>(ex. « UE 15 – Pathologie MS II »).</div>`}
   </div>`;
 };
-async function newMatiere() { const n = await ask('Nouvelle matière', { placeholder: 'ex. UE 15 – Pathologie MS II', ok: 'Créer' }); if (n) { const m = { id: uid(), nom: n }; S.matieres.push(m); await put('matieres', m); go('matiere', { id: m.id }); } }
+async function newMatiere() { const n = await ask('Nouvelle matière', { placeholder: 'ex. UE 15 – Pathologie MS II', ok: 'Créer' }); if (n) { const m = { id: uid(), nom: n }; S.matieres.push(m); await put('matieres', m); flashId = m.id; render(); toast('Matière créée : touche-la pour l\'ouvrir'); } }
+let flashId = null;
 
 VIEWS.matiere = ({ id }) => {
   const m = S.matieres.find(x => x.id === id); if (!m) return VIEWS.home();
@@ -417,7 +419,7 @@ VIEWS.matiere = ({ id }) => {
   <h1>${esc(m.nom)}</h1><p class="sub">${cs.length} cours · ${ann.length} annale${ann.length > 1 ? 's' : ''}</p>
   <div class="stagger">
   <h2>Cours</h2>
-  ${cs.length ? `<div class="group">${cs.map(c => { const st = statsOf(qOfCours(c.id)); return `<button class="li" data-a="${on(() => go('cours', { id: c.id }))}"><span class="badge-ic" style="background:${colorOf(m.id)}1f;color:${colorOf(m.id)}">${I(IC.file)}</span><span class="grow"><span class="t">${esc(c.titre)}</span><span class="m">${st.total} QCM${st.seen ? ` · ${st.rate} % · ${st.err} erreur${st.err > 1 ? 's' : ''}` : ''}${c.pages ? '' : ' · sans PDF'}</span></span>${chev}</button>`; }).join('')}</div>` : `<div class="empty">${emptyArt}Touche <b>+</b> pour ajouter un cours (PDF).</div>`}
+  ${cs.length ? `<div class="group">${cs.map(c => { const st = statsOf(qOfCours(c.id)); return `<button class="li ${flashId === c.id ? 'flash' : ''}" data-a="${on(() => go('cours', { id: c.id }))}"><span class="badge-ic" style="background:${colorOf(m.id)}1f;color:${colorOf(m.id)}">${I(IC.file)}</span><span class="grow"><span class="t">${esc(c.titre)}</span><span class="m">${st.total} QCM${st.seen ? ` · ${st.rate} % · ${st.err} erreur${st.err > 1 ? 's' : ''}` : ''}${c.pages ? '' : ' · sans PDF'}</span></span>${chev}</button>`; }).join('')}</div>` : `<div class="empty">${emptyArt}Touche <b>+</b> pour ajouter un cours (PDF).</div>`}
   <h2>Annales d'entraînement</h2>
   ${ann.length ? `<div class="group">${ann.map(a => `<div class="li"><span class="badge-ic" style="background:var(--card2);color:var(--mute)">${I(IC.clip)}</span><span class="grow"><span class="t">${esc(a.nom)}</span><span class="m">${a.matiereId ? 'Modèle de style pour les QCM' : 'Toutes les matières'}</span></span><button class="ib" style="box-shadow:none;background:var(--card2);color:var(--ko)" data-a="${on(async () => { if (await confirmBox(`Supprimer « ${a.nom} » ?`, 'Supprimer')) { S.annales = S.annales.filter(x => x.id !== a.id); await del('annales', a.id); render(); } })}">${I(IC.trash)}</button></div>`).join('')}</div>` : `<p class="small" style="margin:4px">Ajoute des annales avec <b>+</b> : l'IA s'en sert comme modèle pour que les QCM ressemblent à ceux de l'examen.</p>`}
   </div>`;
@@ -439,7 +441,7 @@ async function addCours(matiereId) {
     if (!titre) continue;
     const c = { id: uid(), matiereId, titre, createdAt: Date.now() };
     try { c.pages = (await pdfText(f, 10)).pages; } catch { toast('PDF illisible'); continue; }
-    S.cours.push(c); await put('cours', c); await put('files', { k: c.id, blob: f }); last = c;
+    S.cours.push(c); await put('cours', c); await put('files', { k: c.id, blob: f }); last = c; flashId = c.id;
   }
   if (last) { toast(files.length > 1 ? `${files.length} cours ajoutés` : 'Cours ajouté'); render(); }
 }
@@ -484,39 +486,7 @@ VIEWS.cours = ({ id }) => {
   ${c.pages ? `<button class="li" data-a="${on(() => openPages(c.id, 1))}"><span class="badge-ic" style="background:var(--card2);color:var(--mute)">${I(IC.file)}</span><span class="grow"><span class="t">Lire le cours</span><span class="m">${c.pages} pages</span></span>${chev}</button>` : ''}
   </div>` : ''}</div>`;
 };
-function addQcmSheet(c) {
-  sheet(`<h2>Ajouter des QCM</h2>
-  <button class="choice" id="q1"><span class="badge-ic" style="background:var(--acc)">${I(IC.clip)}</span><span class="grow"><span class="t">Copier-coller avec une IA <span class="tag">Gratuit</span></span><span class="m">ChatGPT, Claude, Gemini… Le prompt est prêt, tu colles la réponse.</span></span>${chev}</button>
-  <button class="choice" id="q2"><span class="badge-ic" style="background:#2f6fec">${I(IC.spark)}</span><span class="grow"><span class="t">Générer avec Gemini</span><span class="m">Automatique, avec ta clé Gemini (1 à 2 min).</span></span>${chev}</button>`, (el, close) => {
-    el.querySelector('#q1').onclick = () => { close(); setTimeout(() => copySheet(c), 150); };
-    el.querySelector('#q2').onclick = () => { close(); setTimeout(() => genSheet(c), 150); };
-  });
-}
-
-/* --- génération Gemini --- */
-function genSheet(c) {
-  if (!S.set.apiKey) { toast('Ajoute ta clé Gemini dans Réglages'); return tab('settings'); }
-  if (!c.pages) return toast("Ajoute d'abord le PDF du cours (menu ⋯)");
-  sheet(`<h2>Générer avec Gemini</h2><p class="small" style="margin:0 2px 8px">Gemini lit le PDF du cours et rédige des QCM dans le style de tes annales.</p>
-  <label class="f">Nombre de QCM</label><select id="gn"><option>10</option><option selected>15</option><option>20</option><option>30</option></select>
-  <div id="gs" style="margin-top:16px"></div>
-  <div class="grid2" style="margin-top:14px"><button class="btn ghost" id="gc">Fermer</button><button class="btn p" id="go">Générer</button></div>`, (el, close) => {
-    el.querySelector('#gc').onclick = close;
-    el.querySelector('#go').onclick = async () => {
-      const b = el.querySelector('#go'), box = el.querySelector('#gs'); b.disabled = true; const t0 = Date.now();
-      let msg = 'Envoi du cours…'; const tick = setInterval(() => box.innerHTML = `<div class="spin"></div><p class="small" style="text-align:center">${esc(msg)} ${Math.round((Date.now() - t0) / 1000)} s<br>Compte 30 s à 2 min. Garde l'appli ouverte.</p>`, 500);
-      try {
-        const arr = await geminiGenerate(c, +el.querySelector('#gn').value, s => msg = s);
-        const r = addQuestions(c.id, arr); clearInterval(tick);
-        box.innerHTML = `<div class="verdict ok">${I(IC.check, 3)}${r.added} QCM ajoutés</div>`; b.disabled = false; b.textContent = "En générer d'autres"; render();
-      } catch (e) {
-        clearInterval(tick); b.disabled = false;
-        box.innerHTML = `<div class="verdict ko" style="font-size:15px;font-weight:500;overflow-wrap:anywhere">${esc(e.message).replace(/(https:\/\/\S+)/, '<a href="$1" target="_blank" rel="noopener">$1</a>')}</div><button class="btn w" id="gcp">Passer au copier-coller</button>`;
-        box.querySelector('#gcp').onclick = () => { close(); setTimeout(() => copySheet(c), 150); };
-      }
-    };
-  });
-}
+function addQcmSheet(c) { copySheet(c); }
 
 /* --- copier-coller avec n'importe quelle IA --- */
 function copySheet(c) {
@@ -561,8 +531,8 @@ VIEWS.questions.after = v => { const q = S.questions.find(x => x.id === v.open);
 function editQ(q) {
   const ta = 'font-family:inherit;font-size:16px;min-height:64px';
   sheet(`<h2>Modifier la question</h2><label class="f">Énoncé</label><textarea id="e0" style="${ta}">${esc(q.enonce)}</textarea>
-  ${q.propositions.map((p, i) => `<div class="card"><label class="chk" style="padding:0 0 10px"><input type="checkbox" id="v${i}" ${p.vrai ? 'checked' : ''}><b>${L(i)}</b><span class="small">vraie</span></label><textarea id="t${i}" style="${ta}">${esc(p.texte)}</textarea><label class="f">Explication</label><textarea id="x${i}" style="${ta};font-size:15px">${esc(p.explication)}</textarea></div>`).join('')}
-  <label class="f">À retenir</label><textarea id="eg" style="${ta};font-size:15px">${esc(q.explication)}</textarea>
+  ${q.propositions.map((p, i) => `<div class="card"><label class="chk" style="padding:0 0 10px"><input type="checkbox" id="v${i}" ${p.vrai ? 'checked' : ''}><b>${L(i)}</b><span class="small">vraie</span></label><textarea id="t${i}" style="${ta}">${esc(p.texte)}</textarea><label class="f">Explication</label><textarea id="x${i}" style="${ta}">${esc(p.explication)}</textarea></div>`).join('')}
+  <label class="f">À retenir</label><textarea id="eg" style="${ta}">${esc(q.explication)}</textarea>
   <div class="grid2"><div><label class="f">Page</label><input type="number" id="ep" value="${q.page || 0}"></div><div><label class="f">Page figure (0 = aucune)</label><input type="number" id="ef" value="${q.figure_page || 0}"></div></div>
   <div class="grid2" style="margin-top:14px"><button class="btn ghost" id="ec">Annuler</button><button class="btn p" id="es">Enregistrer</button></div>`, (el, close) => {
     el.querySelector('#ec').onclick = close;
@@ -681,19 +651,9 @@ VIEWS.settings = () => `<div class="top"><h1 style="margin:0">Réglages</h1></di
   <div class="card"><p class="small" style="margin:0 0 12px">Tout est stocké sur ce téléphone. Fais une sauvegarde de temps en temps (Fichiers / iCloud) pour ne rien perdre.</p>
   <div class="grid2"><button class="btn ghost" data-a="${on(() => exportAll(true))}">Exporter</button><button class="btn ghost" data-a="${on(importAll)}">Restaurer</button></div>
   <button class="btn s w ghost" style="margin-top:8px" data-a="${on(() => exportAll(false))}">Exporter seulement les QCM (léger)</button></div>
-  <h2>Génération automatique avec Gemini (facultatif)</h2>
-  <div class="card"><p class="small" style="margin:0 0 10px">Clé gratuite sur <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">aistudio.google.com/apikey</a> (« Create API key in new project »). Elle reste sur ce téléphone.</p>
-  <input type="password" id="k" value="${esc(S.set.apiKey)}" placeholder="AIza…" autocomplete="off">
-  <button class="btn p w" style="margin-top:10px" data-a="${on(async (b) => {
-    const k = document.getElementById('k').value.trim(); if (!k) return; b.disabled = true; b.textContent = 'Vérification…';
-    try { const ms = await listModels(k); S.set.apiKey = k; S.set.models = ms; if (!ms.includes(S.set.model)) S.set.model = ms[0] || ''; await saveSet(); toast(`Clé valide · ${ms.length} modèle(s)`); render(); }
-    catch (e) { b.disabled = false; b.textContent = 'Enregistrer et tester la clé'; toast(e.message.slice(0, 140), 5000); }
-  })}">Enregistrer et tester la clé</button>
-  ${S.set.models?.length ? `<label class="f">Modèle</label><select onchange="window.__setModel(this.value)">${S.set.models.map(m => `<option ${m === S.set.model ? 'selected' : ''}>${esc(m)}</option>`).join('')}</select>` : ''}</div>
   <h2>Exemple</h2>
   <div class="group"><button class="li" data-a="${on(loadDemo)}"><span class="badge-ic" style="background:var(--card2);color:var(--mute)">${I(IC.spark)}</span><span class="grow"><span class="t">Charger 12 QCM d'exemple</span><span class="m">UE 15 – Luxation congénitale de hanche</span></span>${chev}</button></div>
   <p class="small" style="text-align:center;margin-top:26px">Révisions Kiné · ${S.questions.length} QCM · ${S.cours.length} cours</p></div>`;
-window.__setModel = m => { S.set.model = m; saveSet(); toast('Modèle : ' + m); };
 
 async function exportAll(withPdf) {
   toast('Préparation de la sauvegarde…');
