@@ -165,10 +165,19 @@ function addQuestions(coursId, arr) {
 }
 
 /* ---------- Gemini ---------- */
+// message clair quand l'API n'est pas activée sur le projet Google de la clé
+function gErr(status, j) {
+  const m = j?.error?.message || 'erreur';
+  if (/has not been used in project|is disabled|SERVICE_DISABLED/i.test(m)) {
+    const link = (m.match(/https:\/\/console\.developers\.google\.com\S+/) || [''])[0].replace(/[.,]$/, '');
+    return new Error("L'API Gemini n'est pas activée pour cette clé. Ouvre ce lien, clique sur « Activer », attends 2-3 minutes puis réessaie : " + link + " — ou crée plutôt ta clé directement sur aistudio.google.com/apikey (« Create API key in new project »).");
+  }
+  return new Error(`${status} — ${m}`);
+}
 const GURL = 'https://generativelanguage.googleapis.com/v1beta/';
 async function listModels(key) {
   const r = await fetch(GURL + 'models?pageSize=200', { headers: { 'x-goog-api-key': key } });
-  const j = await r.json(); if (!r.ok) throw new Error(j.error?.message || 'Clé refusée');
+  const j = await r.json(); if (!r.ok) throw gErr(r.status, j);
   const ver = n => (n.match(/gemini-(\d+(?:\.\d+)?)/) || [0, 0])[1] * 1;
   return (j.models || []).filter(m => (m.supportedGenerationMethods || []).includes('generateContent'))
     .map(m => m.name.replace('models/', ''))
@@ -201,7 +210,8 @@ async function geminiGenerate(cours, n, status) {
         if (!txt) { lastErr = new Error('Réponse vide (' + (j.candidates?.[0]?.finishReason || j.promptFeedback?.blockReason || '?') + ')'); break; }
         return parseAI(txt);
       }
-      lastErr = new Error(`${r.status} — ${j.error?.message || 'erreur'}`);
+      lastErr = gErr(r.status, j);
+      if (r.status === 403) break;
       if (r.status === 400 && withSchema) continue; // schéma refusé : on réessaie sans
       break; // 429 quota / 404 modèle / 5xx : modèle suivant
     }
@@ -385,7 +395,7 @@ function genSheet(c) {
         box.innerHTML = `<div class="verdict ok">${r.added} QCM ajoutés${r.skipped ? ` · ${r.skipped} ignoré(s)` : ''}</div>`; b.disabled = false; b.textContent = 'En générer d\'autres'; render();
       } catch (e) {
         clearInterval(tick); b.disabled = false;
-        box.innerHTML = `<div class="verdict ko" style="font-size:15px">${esc(e.message)}</div><p class="small">${/429|quota|RESOURCE/i.test(e.message) ? 'Quota gratuit atteint pour le moment : réessaie plus tard ou ' : ''}Tu peux utiliser le copier-coller avec n'importe quelle IA.</p><button class="btn w" id="gcp">Passer au copier-coller</button>`;
+        box.innerHTML = `<div class="verdict ko" style="font-size:15px;font-weight:500;overflow-wrap:anywhere">${esc(e.message).replace(/(https:\/\/\S+)/, '<a href="$1" target="_blank" rel="noopener">$1</a>')}</div><p class="small">${/429|quota|RESOURCE/i.test(e.message) ? 'Quota gratuit atteint pour le moment : réessaie plus tard ou ' : ''}Tu peux utiliser le copier-coller avec n'importe quelle IA.</p><button class="btn w" id="gcp">Passer au copier-coller</button>`;
         box.querySelector('#gcp').onclick = () => { close(); copySheet(c); };
       }
     };

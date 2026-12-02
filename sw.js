@@ -1,5 +1,5 @@
 // Service worker : l'appli et pdf.js sont mis en cache pour fonctionner hors ligne.
-const V = 'revikine-v1';
+const V = 'revikine-v2';
 const SHELL = ['./', 'index.html', 'app.js', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png', 'apple-touch-icon.png',
   'vendor/pdf.min.mjs', 'vendor/pdf.worker.min.mjs', 'demo/exemple-lch.json'];
 self.addEventListener('install', e => { e.waitUntil(caches.open(V).then(c => c.addAll(SHELL)).then(() => self.skipWaiting())); });
