@@ -152,8 +152,10 @@ TÂCHE : rédige ${n} QCM en français, construits UNIQUEMENT à partir de ce co
 
 RÈGLES DES QCM (format de l'examen) :
 - Chaque question = un énoncé court (thème ou début de phrase, éventuellement « Vrai ou faux : ») puis exactement 5 propositions (A à E).
-- Une ou plusieurs propositions vraies (au moins 1, idéalement 2 à 4 ; varier le nombre d'une question à l'autre). Barème tout ou rien.
-- Les fausses propositions doivent être plausibles, à la manière des annales : inversion (abduction/adduction, interne/externe, haut/bas), chiffre ou âge modifié, mauvais nom de manœuvre, de signe ou de classification, généralisation abusive (« toujours », « obligatoirement », « uniquement »).
+- Au moins 1 proposition vraie ; le nombre de propositions vraies est libre (de 1 à 5) et doit varier de façon imprévisible d'une question à l'autre. Barème tout ou rien.
+- NIVEAU : questions les plus difficiles possible, au niveau des pièges les plus durs d'un examen de kiné. Chaque proposition, vraie ou fausse, doit demander une connaissance précise du cours.
+- PIÈGES : les fausses propositions doivent être très proches de la vérité et ne différer que par un seul détail : inversion (abduction/adduction, interne/externe, médial/latéral, homo/controlatéral, flexion/extension), chiffre, angle, âge ou durée légèrement modifié, nom de manœuvre, de signe, de test ou de classification échangé avec un voisin, type ou stade de classification décalé, cause et conséquence inversées, définition attribuée à la mauvaise notion, généralisation abusive (« toujours », « obligatoirement », « uniquement », « jamais »).
+- Les propositions vraies doivent aussi être formulées de façon à sembler suspectes (reformulation, négation, détail inhabituel mais exact). Aucune proposition ne doit être fausse de manière évidente ou absurde.
 - Couvrir tout le cours, en priorité les notions signalées importantes (« ++ », « +++ », « à retenir », « QCM », définitions, chiffres, classifications, manœuvres, traitements).
 - Pas de question en double avec la liste existante ci-dessous.
 
