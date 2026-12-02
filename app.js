@@ -47,21 +47,51 @@ function record(q, ok) { q.stats = q.stats || { n: 0, ok: 0 }; q.stats.n++; if (
 function statsOf(qs) { const seen = qs.filter(q => q.stats); const okNow = seen.filter(q => q.stats.last).length; return { total: qs.length, seen: seen.length, ok: okNow, err: seen.length - okNow, rate: pct(okNow, seen.length) }; }
 
 /* ---------- PDF (pdf.js chargé à la demande) ---------- */
-let pdfjs;
-async function PDF() { if (!pdfjs) { pdfjs = await import('./vendor/pdf.min.mjs'); pdfjs.GlobalWorkerOptions.workerSrc = new URL('./vendor/pdf.worker.min.mjs', import.meta.url).href; } return pdfjs; }
+// pdf.js 3.11 (version « legacy » : compatible avec les anciens iPhone), chargé à la demande
+let pdfjsP = null;
+function PDF() {
+  if (!pdfjsP) pdfjsP = new Promise((res, rej) => {
+    if (window.pdfjsLib) return res(window.pdfjsLib);
+    const s = document.createElement('script'); s.src = './vendor/pdf3.min.js';
+    s.onload = () => { const lib = window.pdfjsLib || window['pdfjs-dist/build/pdf']; if (!lib) { pdfjsP = null; return rej(new Error('pdf.js absent')); } lib.GlobalWorkerOptions.workerSrc = './vendor/pdf3.worker.min.js'; res(lib); };
+    s.onerror = () => { pdfjsP = null; rej(new Error('pdf.js non chargé')); };
+    document.head.appendChild(s);
+  });
+  return pdfjsP;
+}
+const withTimeout = (p, ms) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error('délai dépassé')), ms))]);
+// lecture d'un fichier choisi : le contenu est gardé en ArrayBuffer (plus fiable que Blob dans IndexedDB sur iPhone)
+async function readFile(f) {
+  const buf = await f.arrayBuffer();
+  const head = new TextDecoder('latin1').decode(new Uint8Array(buf.slice(0, 1024)));
+  const kind = head.includes('%PDF') ? 'pdf' : (/^image\//.test(f.type) || /\.(jpe?g|png|gif|webp|heic|heif)$/i.test(f.name)) ? 'image' : 'other';
+  return { buf, kind, type: f.type || (kind === 'pdf' ? 'application/pdf' : 'application/octet-stream'), name: f.name || '' };
+}
+// fichier enregistré (gère aussi l'ancien format { blob })
+async function getFile(k) {
+  const r = await dbGet('files', k); if (!r) return null;
+  if (r.buf) return r;
+  if (r.blob) return { k, buf: await r.blob.arrayBuffer(), kind: 'pdf', type: r.blob.type || 'application/pdf', name: '' };
+  return null;
+}
+const fileBlob = r => new Blob([r.buf], { type: r.type || '' });
+const openPdf = async buf => withTimeout((await PDF()).getDocument({ data: new Uint8Array(buf.slice(0)), isEvalSupported: false }).promise, 30000);
 const docCache = new Map(), pageCache = new Map();
 async function pdfDoc(coursId) {
   if (docCache.has(coursId)) return docCache.get(coursId);
-  const f = await dbGet('files', coursId); if (!f) return null;
-  const p = (await PDF()).getDocument({ data: new Uint8Array(await f.blob.arrayBuffer()) }).promise;
+  const r = await getFile(coursId); if (!r || r.kind !== 'pdf') return null;
+  const p = openPdf(r.buf).catch(() => { docCache.delete(coursId); return null; });
   docCache.set(coursId, p); return p;
 }
+const toDataURL = b => new Promise(res => { const r = new FileReader(); r.onload = () => res(String(r.result)); r.readAsDataURL(b); });
 async function pageImage(coursId, n) {
   const key = coursId + ':' + n; if (pageCache.has(key)) return pageCache.get(key);
+  const r = await getFile(coursId); if (!r) return null;
+  if (r.kind === 'image') { if (n !== 1) return null; const out = { crop: null, full: await toDataURL(fileBlob(r)) }; pageCache.set(key, out); return out; }
   const doc = await pdfDoc(coursId); if (!doc || n < 1 || n > doc.numPages) return null;
   const page = await doc.getPage(n); const v1 = page.getViewport({ scale: 1 });
   const vp = page.getViewport({ scale: Math.min(2.2, 1300 / v1.width) });
-  const cv = document.createElement('canvas'); cv.width = vp.width; cv.height = vp.height;
+  const cv = document.createElement('canvas'); cv.width = Math.round(vp.width); cv.height = Math.round(vp.height);
   await page.render({ canvasContext: cv.getContext('2d'), viewport: vp }).promise;
   const full = cv.toDataURL('image/jpeg', 0.82);
   // recherche de la plus grande image de la page pour la recadrer (sinon page entière)
@@ -90,17 +120,19 @@ async function pageImage(coursId, n) {
   } catch (e) { /* recadrage impossible : page entière */ }
   const out = { crop, full }; pageCache.set(key, out); return out;
 }
-async function pdfText(blob, maxChars = 200000) {
-  const doc = await (await PDF()).getDocument({ data: new Uint8Array(await blob.arrayBuffer()) }).promise;
+// texte d'un PDF (src = fichier choisi ou fichier enregistré)
+async function pdfText(src, maxChars = 200000) {
+  const buf = src.buf || await src.arrayBuffer();
+  const doc = await openPdf(buf);
   let out = '';
   for (let i = 1; i <= doc.numPages && out.length < maxChars; i++) {
     const tc = await (await doc.getPage(i)).getTextContent();
-    out += `\n[Page ${i}]\n` + tc.items.map(it => it.str + (it.hasEOL ? '\n' : ' ')).join('').replace(/[ \t]+/g, ' ');
+    out += `\n[Page ${i}]\n` + tc.items.map(it => (it.str || '') + (it.hasEOL ? '\n' : ' ')).join('').replace(/[ \t]+/g, ' ');
   }
   return { text: out.slice(0, maxChars), pages: doc.numPages };
 }
-const blobToB64 = b => new Promise(res => { const r = new FileReader(); r.onload = () => res(String(r.result).split(',')[1]); r.readAsDataURL(b); });
-const b64ToBlob = (b, type) => new Blob([Uint8Array.from(atob(b), c => c.charCodeAt(0))], { type });
+const blobToB64 = b => toDataURL(b).then(u => u.split(',')[1]);
+const b64ToBuf = b => Uint8Array.from(atob(b), c => c.charCodeAt(0)).buffer;
 
 /* ---------- prompt de génération ---------- */
 function annalesText(matiereId) {
@@ -327,7 +359,14 @@ function confirmBox(text, ok = 'Confirmer', danger = true) {
   }));
 }
 function pickFile(accept, multiple = false) {
-  return new Promise(res => { const i = document.createElement('input'); i.type = 'file'; i.accept = accept; i.multiple = multiple; i.onchange = () => res([...i.files]); i.click(); });
+  return new Promise(res => {
+    document.querySelectorAll('input[data-pick]').forEach(x => x.remove());
+    const i = document.createElement('input'); i.type = 'file'; i.dataset.pick = 1; if (accept) i.accept = accept; i.multiple = multiple;
+    i.style.cssText = 'position:fixed;left:-1000px;top:0;opacity:0';
+    let done = false; const fin = () => { if (done) return; done = true; const fs = [...(i.files || [])]; i.remove(); res(fs); };
+    i.addEventListener('change', fin); i.addEventListener('input', fin);
+    document.body.appendChild(i); i.click();
+  });
 }
 
 /* ---------- lecteur de pages du cours (défilement vertical, page entière) ---------- */
@@ -372,14 +411,14 @@ function correctionHTML(q, sel) {
 async function fillFigure(q) {
   const box = document.getElementById('fig-' + q.id); if (!box) return;
   if (q.figure_page > 0) {
-    const has = await dbGet('files', q.coursId);
+    const has = await getFile(q.coursId);
     if (!has) { box.innerHTML = `<p class="small">Une figure du cours (p. ${q.figure_page}) illustre cette correction : ajoute le PDF du cours pour l'afficher.</p>`; return; }
     box.innerHTML = '<div class="spin"></div>';
     const im = await pageImage(q.coursId, q.figure_page).catch(() => null);
     if (!document.body.contains(box)) return;
     if (im) {
       box.innerHTML = `<figure class="fig press"><img src="${im.crop || im.full}" alt="Figure page ${q.figure_page}"><figcaption>${I(IC.expand)}Figure du cours, page ${q.figure_page} · toucher pour ouvrir la page</figcaption></figure>`;
-      box.querySelector('figure').onclick = () => openPages(q.coursId, q.figure_page);
+      box.querySelector('figure').onclick = () => openDoc(coursOf(q) || { id: q.coursId, pages: 1 }, q.figure_page);
     } else box.innerHTML = ''; return;
   }
   if (q.image_wikimedia) {
@@ -419,7 +458,7 @@ VIEWS.matiere = ({ id }) => {
   <h1>${esc(m.nom)}</h1><p class="sub">${cs.length} cours · ${ann.length} annale${ann.length > 1 ? 's' : ''}</p>
   <div class="stagger">
   <h2>Cours</h2>
-  ${cs.length ? `<div class="group">${cs.map(c => { const st = statsOf(qOfCours(c.id)); return `<button class="li ${flashId === c.id ? 'flash' : ''}" data-a="${on(() => go('cours', { id: c.id }))}"><span class="badge-ic" style="background:${colorOf(m.id)}1f;color:${colorOf(m.id)}">${I(IC.file)}</span><span class="grow"><span class="t">${esc(c.titre)}</span><span class="m">${st.total} QCM${st.seen ? ` · ${st.rate} % · ${st.err} erreur${st.err > 1 ? 's' : ''}` : ''}${c.pages ? '' : ' · sans PDF'}</span></span>${chev}</button>`; }).join('')}</div>` : `<div class="empty">${emptyArt}Touche <b>+</b> pour ajouter un cours (PDF).</div>`}
+  ${cs.length ? `<div class="group">${cs.map(c => { const st = statsOf(qOfCours(c.id)); return `<button class="li ${flashId === c.id ? 'flash' : ''}" data-a="${on(() => go('cours', { id: c.id }))}"><span class="badge-ic" style="background:${colorOf(m.id)}1f;color:${colorOf(m.id)}">${I(IC.file)}</span><span class="grow"><span class="t">${esc(c.titre)}</span><span class="m">${st.total} QCM${st.seen ? ` · ${st.rate} % · ${st.err} erreur${st.err > 1 ? 's' : ''}` : ''}${c.pages || c.fname ? '' : ' · sans document'}</span></span>${chev}</button>`; }).join('')}</div>` : `<div class="empty">${emptyArt}Touche <b>+</b> pour ajouter un cours (PDF).</div>`}
   <h2>Annales d'entraînement</h2>
   ${ann.length ? `<div class="group">${ann.map(a => `<div class="li"><span class="badge-ic" style="background:var(--card2);color:var(--mute)">${I(IC.clip)}</span><span class="grow"><span class="t">${esc(a.nom)}</span><span class="m">${a.matiereId ? 'Modèle de style pour les QCM' : 'Toutes les matières'}</span></span><button class="ib" style="box-shadow:none;background:var(--card2);color:var(--ko)" data-a="${on(async () => { if (await confirmBox(`Supprimer « ${a.nom} » ?`, 'Supprimer')) { S.annales = S.annales.filter(x => x.id !== a.id); await del('annales', a.id); render(); } })}">${I(IC.trash)}</button></div>`).join('')}</div>` : `<p class="small" style="margin:4px">Ajoute des annales avec <b>+</b> : l'IA s'en sert comme modèle pour que les QCM ressemblent à ceux de l'examen.</p>`}
   </div>`;
@@ -433,24 +472,46 @@ function addToMatiere(id) {
   });
 }
 async function addCours(matiereId) {
-  const files = await pickFile('application/pdf', true); if (!files.length) return;
+  const files = await pickFile('', true); if (!files.length) return;
   let last;
   for (const f of files) {
-    const def = f.name.replace(/\.pdf$/i, '').replace(/^[0-9a-f]{8}-/i, '').replace(/[-_]+/g, ' ');
+    const def = f.name.replace(/\.[a-z0-9]+$/i, '').replace(/^[0-9a-f]{8}-/i, '').replace(/[-_]+/g, ' ');
     const titre = files.length === 1 ? await ask('Titre du cours', { value: def, ok: 'Ajouter' }) : def;
     if (!titre) continue;
     const c = { id: uid(), matiereId, titre, createdAt: Date.now() };
-    try { c.pages = (await pdfText(f, 10)).pages; } catch { toast('PDF illisible'); continue; }
-    S.cours.push(c); await put('cours', c); await put('files', { k: c.id, blob: f }); last = c; flashId = c.id;
+    const msg = await attachFile(c, f); if (msg === null) continue;
+    S.cours.push(c); await put('cours', c); last = c; flashId = c.id;
+    toast(msg || 'Cours ajouté', msg ? 5000 : 2600);
   }
-  if (last) { toast(files.length > 1 ? `${files.length} cours ajoutés` : 'Cours ajouté'); render(); }
+  if (last) render();
+}
+// enregistre le fichier d'un cours ; renvoie '' si tout va bien, un message sinon, null si échec total
+async function attachFile(c, f) {
+  let r; try { r = await readFile(f); } catch (e) { toast('Impossible de lire ce fichier'); return null; }
+  let msg = '';
+  c.kind = r.kind; c.fname = r.name; c.pages = 0;
+  if (r.kind === 'pdf') {
+    try { c.pages = (await openPdf(r.buf)).numPages; }
+    catch (e) { msg = (e && e.name === 'PasswordException' ? 'PDF protégé par mot de passe' : 'Aperçu du PDF indisponible') + ' : le cours est ajouté, les QCM marchent, seules les figures ne s’afficheront pas.'; }
+  } else if (r.kind === 'image') c.pages = 1;
+  else msg = 'Document ajouté. Aperçu indisponible pour ce format (seul le PDF affiche les figures), mais tu peux créer les QCM.';
+  try { await put('files', { k: c.id, buf: r.buf, kind: r.kind, type: r.type, name: r.name }); }
+  catch (e) { toast('Fichier trop lourd pour être enregistré'); return null; }
+  docCache.delete(c.id); [...pageCache.keys()].filter(k => k.startsWith(c.id)).forEach(k => pageCache.delete(k));
+  return msg;
 }
 async function addAnnales(matiereId) {
-  const files = await pickFile('application/pdf', true); if (!files.length) return;
+  const files = await pickFile('', true); if (!files.length) return;
   let n = 0;
   for (const f of files) {
-    try { const { text } = await pdfText(f, 40000); const a = { id: uid(), nom: f.name.replace(/\.pdf$/i, '').replace(/^[0-9a-f]{8}-/i, ''), matiereId, texte: text.replace(/\[Page \d+\]\n/g, '').trim() }; S.annales.push(a); await put('annales', a); n++; }
-    catch { toast('Impossible de lire ' + f.name); }
+    let texte = '';
+    try {
+      const r = await readFile(f);
+      if (r.kind === 'pdf') texte = (await pdfText(r, 40000)).text.replace(/\[Page \d+\]\n/g, '').trim();
+      else if (/^text\//.test(r.type) || /\.(txt|md|csv)$/i.test(r.name)) texte = new TextDecoder().decode(new Uint8Array(r.buf)).slice(0, 40000);
+    } catch (e) { texte = ''; }
+    if (!texte) { toast(`« ${f.name} » : texte illisible. Ajoute les annales en PDF (non scanné) ou en .txt.`, 5000); continue; }
+    const a = { id: uid(), nom: f.name.replace(/\.[a-z0-9]+$/i, '').replace(/^[0-9a-f]{8}-/i, ''), matiereId, texte }; S.annales.push(a); await put('annales', a); n++;
   }
   if (n) { toast(`${n} annale${n > 1 ? 's' : ''} ajoutée${n > 1 ? 's' : ''}`); render(); }
 }
@@ -460,22 +521,27 @@ async function removeCours(id) {
   await del('cours', id); await del('files', id); docCache.delete(id);
 }
 async function replacePdf(c) {
-  const f = (await pickFile('application/pdf'))[0]; if (!f) return;
-  try { c.pages = (await pdfText(f, 10)).pages; } catch { return toast('PDF illisible'); }
-  await put('files', { k: c.id, blob: f }); docCache.delete(c.id); [...pageCache.keys()].filter(k => k.startsWith(c.id)).forEach(k => pageCache.delete(k));
-  await put('cours', c); toast('PDF enregistré'); render();
+  const f = (await pickFile(''))[0]; if (!f) return;
+  const msg = await attachFile(c, f); if (msg === null) return;
+  await put('cours', c); toast(msg || 'Document enregistré', msg ? 5000 : 2600); render();
+}
+// ouvrir le document d'un cours
+function openDoc(c, page = 1) {
+  if (c.kind === 'image') return pageImage(c.id, 1).then(im => im && openImage(im.full, c.titre));
+  if (c.pages) return openPages(c.id, page);
+  toast('Aperçu indisponible pour ce format');
 }
 
 VIEWS.cours = ({ id }) => {
   const c = S.cours.find(x => x.id === id); if (!c) return VIEWS.home();
   const qs = qOfCours(id), st = statsOf(qs), m = S.matieres.find(x => x.id === c.matiereId), nf = qs.filter(q => q.flag).length;
   return `${top(m?.nom || 'Retour', `<button class="ib" data-a="${on(() => actions(c.titre, [
-    ...(c.pages ? [{ label: 'Ouvrir le PDF du cours', icon: IC.file, fn: () => openPages(c.id, 1) }] : []),
-    { label: c.pages ? 'Remplacer le PDF' : 'Ajouter le PDF', icon: IC.file, fn: () => replacePdf(c) },
+    ...(c.pages ? [{ label: 'Ouvrir le PDF du cours', icon: IC.file, fn: () => openDoc(c, 1) }] : []),
+    { label: c.pages || c.fname ? 'Remplacer le document' : 'Ajouter le document (PDF)', icon: IC.file, fn: () => replacePdf(c) },
     { label: 'Renommer le cours', icon: IC.edit, fn: async () => { const n = await ask('Renommer le cours', { value: c.titre }); if (n) { c.titre = n; await put('cours', c); render(); } } },
     { label: 'Supprimer le cours', icon: IC.trash, danger: true, fn: async () => { if (await confirmBox(`Supprimer ce cours et ses ${qs.length} QCM ?`, 'Supprimer')) { await removeCours(id); back(); } } }]))}">${I(IC.more)}</button>
     <button class="ib acc" data-a="${on(() => addQcmSheet(c))}" aria-label="Ajouter des QCM">${I(IC.plus, 2.6)}</button>`)}
-  <h1>${esc(c.titre)}</h1><p class="sub">${c.pages ? `PDF · ${c.pages} pages` : 'Pas de PDF'} · ${qs.length} QCM</p>
+  <h1>${esc(c.titre)}</h1><p class="sub">${c.kind === 'image' ? 'Image' : c.pages ? `PDF · ${c.pages} pages` : c.fname ? 'Document joint' : 'Pas de document'} · ${qs.length} QCM</p>
   <div class="stagger">
   ${qs.length ? `<div class="card statrow">${ring(st.rate, 70, 8)}<div class="grow"><div style="font-weight:700">${st.seen ? 'Réussite actuelle' : 'Pas encore travaillé'}</div><div class="small">${st.seen}/${st.total} questions vues · ${st.err} erreur${st.err > 1 ? 's' : ''}</div></div></div>
   <button class="btn p w" data-a="${on(() => startTrain(qs, c.titre))}">S'entraîner · ${qs.length} QCM</button>` :
@@ -483,8 +549,8 @@ VIEWS.cours = ({ id }) => {
   ${qs.length ? `<div class="group" style="margin-top:14px">
   ${st.err ? `<button class="li" data-a="${on(() => startTrain(qs.filter(q => q.stats?.last === false), 'Erreurs – ' + c.titre))}"><span class="badge-ic" style="background:var(--kobg);color:var(--ko)">${I(IC.redo)}</span><span class="grow"><span class="t">Refaire mes erreurs</span><span class="m">${st.err} question${st.err > 1 ? 's' : ''} ratée${st.err > 1 ? 's' : ''}</span></span>${chev}</button>` : ''}
   <button class="li" data-a="${on(() => go('questions', { id }))}"><span class="badge-ic" style="background:var(--card2);color:var(--mute)">${I(IC.list)}</span><span class="grow"><span class="t">Toutes les questions</span><span class="m">${nf ? nf + ' signalée' + (nf > 1 ? 's' : '') + ' · ' : ''}corrections, modifier, supprimer</span></span>${chev}</button>
-  ${c.pages ? `<button class="li" data-a="${on(() => openPages(c.id, 1))}"><span class="badge-ic" style="background:var(--card2);color:var(--mute)">${I(IC.file)}</span><span class="grow"><span class="t">Lire le cours</span><span class="m">${c.pages} pages</span></span>${chev}</button>` : ''}
-  </div>` : ''}</div>`;
+  ${c.pages ? `<button class="li" data-a="${on(() => openDoc(c, 1))}"><span class="badge-ic" style="background:var(--card2);color:var(--mute)">${I(IC.file)}</span><span class="grow"><span class="t">Lire le cours</span><span class="m">${c.kind === 'image' ? 'Image' : c.pages + ' pages'}</span></span>${chev}</button>` : ''}
+  </div>` : ''}${!qs.length && c.pages ? `<div class="group" style="margin-top:14px"><button class="li" data-a="${on(() => openDoc(c, 1))}"><span class="badge-ic" style="background:var(--card2);color:var(--mute)">${I(IC.file)}</span><span class="grow"><span class="t">Lire le cours</span><span class="m">${c.kind === 'image' ? 'Image' : c.pages + ' pages'}</span></span>${chev}</button></div>` : ''}</div>`;
 };
 function addQcmSheet(c) { copySheet(c); }
 
@@ -504,7 +570,7 @@ function copySheet(c) {
     el.querySelector('#cc').onclick = async () => {
       const b = el.querySelector('#cc'); b.disabled = true; b.textContent = 'Préparation…';
       let text = '';
-      if (el.querySelector('#ct').checked) { const f = await dbGet('files', c.id); if (f) text = (await pdfText(f.blob, 120000)).text; else toast('Pas de PDF pour ce cours'); }
+      if (el.querySelector('#ct').checked) { const f = await getFile(c.id); if (f && f.kind === 'pdf') { try { text = (await pdfText(f, 120000)).text; } catch { toast('Texte du PDF illisible : joins plutôt le fichier à ton IA'); } } else toast('Le texte ne peut être extrait que d’un PDF : joins le fichier à ton IA'); }
       const p = buildPrompt(c, +el.querySelector('#cn').value, { copy: true, courseText: text });
       try { await navigator.clipboard.writeText(p); b.innerHTML = `${I(IC.check, 3)}Prompt copié`; }
       catch { el.querySelector('#cr').value = p; b.textContent = 'Copie bloquée : prompt placé dans la zone ci-dessous'; }
@@ -658,7 +724,8 @@ VIEWS.settings = () => `<div class="top"><h1 style="margin:0">Réglages</h1></di
 async function exportAll(withPdf) {
   toast('Préparation de la sauvegarde…');
   const out = { app: 'revisions-kine', v: 1, date: new Date().toISOString(), matieres: S.matieres, cours: S.cours, questions: S.questions, annales: S.annales, pdfs: {} };
-  if (withPdf) for (const c of S.cours) { const f = await dbGet('files', c.id); if (f) out.pdfs[c.id] = await blobToB64(f.blob); }
+  out.fileMeta = {};
+  if (withPdf) for (const c of S.cours) { const f = await getFile(c.id); if (f) { out.pdfs[c.id] = await blobToB64(fileBlob(f)); out.fileMeta[c.id] = { kind: f.kind, type: f.type, name: f.name }; } }
   const blob = new Blob([JSON.stringify(out)], { type: 'application/json' });
   const name = `revisions-kine-${new Date().toISOString().slice(0, 10)}.json`;
   const file = new File([blob], name, { type: 'application/json' });
@@ -674,7 +741,7 @@ async function importAll() {
   let d; try { d = JSON.parse(await f.text()); if (d.app !== 'revisions-kine') throw 0; } catch { return toast('Fichier de sauvegarde non reconnu'); }
   if (!(await confirmBox(`Remplacer toutes les données par cette sauvegarde (${d.questions.length} QCM) ?`, 'Restaurer'))) return;
   for (const s of ['matieres', 'cours', 'questions', 'annales']) { await tx(s, 'readwrite', st => st.clear()); await putMany(s, d[s] || []); S[s] = d[s] || []; }
-  for (const [k, b] of Object.entries(d.pdfs || {})) await put('files', { k, blob: b64ToBlob(b, 'application/pdf') });
+  for (const [k, b] of Object.entries(d.pdfs || {})) { const m = (d.fileMeta || {})[k] || { kind: 'pdf', type: 'application/pdf', name: '' }; await put('files', { k, buf: b64ToBuf(b), ...m }); }
   docCache.clear(); pageCache.clear(); toast('Sauvegarde restaurée'); tab('home');
 }
 async function loadDemo() {
